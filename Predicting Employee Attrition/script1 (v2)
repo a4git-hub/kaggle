@@ -1,0 +1,92 @@
+# Predicting Employee Attrition, version 2
+# Idea: exact values (above all monthly_income) carry signal that tree models blur together.
+# A logistic regression gets one on/off column per exact value, then boosted trees build on it.
+import gc, sys, time, warnings
+from pathlib import Path
+import numpy as np, pandas as pd, scipy.sparse as sp
+import lightgbm as lgb
+from catboost import CatBoostClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.preprocessing import OneHotEncoder, SplineTransformer, StandardScaler
+warnings.filterwarnings("ignore")
+
+# 1. Load
+root = Path("/kaggle/input")
+if not root.exists():
+    root = Path(sys.argv[1])
+folder = next(root.rglob("train.csv")).parent
+train = pd.read_csv(folder / "train.csv")
+test = pd.read_csv(folder / "test.csv")
+sub = pd.read_csv(folder / "sample_submission.csv")
+y = (train["attrition"] == "Yes").astype(int).values
+n = len(train)
+X = pd.concat([train.drop(columns=["id", "attrition"]), test.drop(columns="id")], ignore_index=True)
+X["uses_ai_tools_at_work"] = X["uses_ai_tools_at_work"].astype(int)
+cats = [c for c in X if not pd.api.types.is_numeric_dtype(X[c])]
+smooth = [c for c in X if c not in cats and X[c].nunique() > 12]
+
+# 2. Inputs for the logistic regression: exact values + smooth curves
+blocks = []
+for c in X:
+    v = X[[c]].astype(str)
+    enc = OneHotEncoder(handle_unknown="ignore", min_frequency=5, dtype=np.float32).fit(v[:n])
+    blocks.append(enc.transform(v).tocsr())
+    if c in smooth:
+        curve = SplineTransformer(n_knots=6, knots="quantile", extrapolation="constant")
+        blocks.append(sp.csr_matrix(StandardScaler().fit_transform(curve.fit_transform(X[[c]])).astype(np.float32)))
+Z = sp.hstack(blocks, dtype=np.float32).tocsr()
+del blocks, v
+gc.collect()
+
+# 3. Inputs for the tree models
+L = X.copy()
+for c in cats:
+    L[c] = L[c].astype("category")
+K = L.copy()
+K["income_exact"] = X["monthly_income"].astype("int32")   # CatBoost treats these as labels
+K["commute_exact"] = X["commute_minutes"].astype("int32")
+cat_cols = cats + ["income_exact", "commute_exact"]
+params = dict(objective="binary", metric="auc", learning_rate=0.05, num_leaves=16,
+              min_child_samples=200, feature_fraction=0.5, bagging_fraction=0.8,
+              bagging_freq=1, lambda_l2=5, seed=1, verbose=-1)
+
+def lgbm(A, B, T, ya, yb, ia=None, ib=None, it=None):
+    d = lgb.Dataset(A, ya, init_score=ia)
+    v = lgb.Dataset(B, yb, init_score=ib, reference=d)
+    m = lgb.train(params, d, 4000, valid_sets=[v], callbacks=[lgb.early_stopping(100, verbose=False)])
+    add = lambda s: 0 if s is None else s
+    return m.predict(B, raw_score=True) + add(ib), m.predict(T, raw_score=True) + add(it)
+
+# 4. Train 4 models on 5 folds
+names = ["logreg", "lgb_init", "lgb_feat", "catboost"]
+oof = {k: np.zeros(n) for k in names}
+pred = {k: np.zeros(len(test)) for k in names}
+for f, (a, b) in enumerate(StratifiedKFold(5, shuffle=True, random_state=42).split(X[:n], y)):
+    new = lambda: LogisticRegression(C=0.03, max_iter=150)
+    # scores for the training rows come from models that never saw those rows
+    s_a = cross_val_predict(new(), Z[a], y[a], cv=3, method="decision_function")
+    lr = new().fit(Z[a], y[a])
+    s_b, s_t = lr.decision_function(Z[b]), lr.decision_function(Z[n:])
+    out = {"logreg": (s_b, s_t)}
+    A, B, T = L.iloc[a], L.iloc[b], L.iloc[n:]
+    out["lgb_init"] = lgbm(A, B, T, y[a], y[b], s_a, s_b, s_t)          # trees start from the LR's guess
+    out["lgb_feat"] = lgbm(A.assign(lr=s_a), B.assign(lr=s_b), T.assign(lr=s_t), y[a], y[b])  # LR guess as a column
+    cb = CatBoostClassifier(iterations=700, learning_rate=0.1, depth=6, eval_metric="AUC", verbose=0,
+                            random_seed=1, max_ctr_complexity=1, early_stopping_rounds=60, cat_features=cat_cols)
+    cb.fit(K.iloc[a], y[a], eval_set=(K.iloc[b], y[b]))
+    out["catboost"] = tuple(cb.predict(K.iloc[r], prediction_type="RawFormulaVal") for r in (b, np.arange(n, len(K))))
+    del cb, lr, A, B, T
+    gc.collect()
+    for k in names:
+        oof[k][b] = out[k][0]
+        pred[k] += out[k][1] / 5
+    print(f"fold {f}", {k: round(roc_auc_score(y[b], oof[k][b]), 5) for k in names}, flush=True)
+
+# 5. Blend the three tree models and save
+use = ["lgb_init", "lgb_feat", "catboost"]
+print("BLEND CV AUC", round(roc_auc_score(y, sum(oof[k] for k in use)), 5))
+sub["attrition"] = 1 / (1 + np.exp(-sum(pred[k] for k in use) / 3))
+sub.to_csv("submission_v2.csv", index=False)
+np.savez("v2_preds.npz", **{"o_"+k: oof[k] for k in names}, **{"t_"+k: pred[k] for k in names})
