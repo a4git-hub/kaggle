@@ -1,0 +1,52 @@
+import numpy as np, pandas as pd
+from scipy.stats import rankdata
+from scipy.special import logit, expit
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold
+from sklearn.metrics import roc_auc_score
+
+DATA, OOF = "data", "oof"   # folders with the competition files and the OOF dataset
+
+y = (pd.read_csv(f"{DATA}/train.csv", usecols=["attrition"])["attrition"] == "Yes").astype(int).values
+test_ids = pd.read_csv(f"{DATA}/test.csv", usecols=["id"])["id"].values
+
+# 1. Collect each model's predictions: on train (out-of-fold) and on test
+base, base_t = pd.read_csv(f"{OOF}/base_oof.csv"), pd.read_csv(f"{OOF}/base_test.csv")
+yek, yek_t = pd.read_csv(f"{OOF}/yekenot_realmlp_oof.csv"), pd.read_csv(f"{OOF}/yekenot_realmlp_test.csv")
+v2 = np.load("v2_preds.npz")
+
+oof, tst = {}, {}
+for c in ["glmboost", "realmlp", "gpt2", "gentf_random", "gentf_fixed_bag4"]:
+    oof[c], tst[c] = base[c].values, base_t[c].values
+oof["yek_realmlp"], tst["yek_realmlp"] = yek["attrition"].values, yek_t["attrition"].values
+for k in ["logreg", "lgb_init", "lgb_feat", "catboost"]:
+    oof["v2_" + k], tst["v2_" + k] = v2["o_" + k], v2["t_" + k]
+
+# 2. Put every model on the same scale: rank, then logit
+def to_scale(v):
+    r = rankdata(v) / (len(v) + 1)
+    return logit(np.clip(r, 1e-6, 1 - 1e-6))
+F = np.column_stack([to_scale(oof[c]) for c in oof])
+T = np.column_stack([to_scale(tst[c]) for c in tst])
+
+# 3. Pick how much regularization the stacker gets, using inner folds
+def pick_C(A, ya):
+    scores = {}
+    for C in (0.003, 0.01, 0.03, 0.1, 1):
+        s = np.zeros(len(A))
+        for a, b in StratifiedKFold(3, shuffle=True, random_state=0).split(A, ya):
+            s[b] = LogisticRegression(C=C, solver="newton-cholesky").fit(A[a], ya[a]).decision_function(A[b])
+        scores[C] = roc_auc_score(ya, s)
+    return max(scores, key=scores.get)
+
+# 4. Honest CV score for the whole stack (C is picked inside each fold)
+s = np.zeros(len(y))
+for a, b in StratifiedKFold(5, shuffle=True, random_state=42).split(F, y):
+    m = LogisticRegression(C=pick_C(F[a], y[a]), solver="newton-cholesky").fit(F[a], y[a])
+    s[b] = m.decision_function(F[b])
+print("stack CV AUC:", round(roc_auc_score(y, s), 5))   # 0.83753
+
+# 5. Fit on all of train, predict test, save
+m = LogisticRegression(C=pick_C(F, y), solver="newton-cholesky").fit(F, y)
+print(dict(zip(oof, m.coef_[0].round(3))))              # how much each model is trusted
+pd.DataFrame({"id": test_ids, "attrition": expit(m.decision_function(T))}).to_csv("submission_v3.csv", index=False)
